@@ -77,11 +77,11 @@ namespace Nager.FileCompressService.Services
 
                 if (savingsPercentage > 0)
                 {
-                    this._logger.LogInformation($"{currentDepth} {directoryPath} - possible saving {FileSizeHelper.FormatBytes(totalSavingsSize)} [{savingsPercentage}%]");
+                    this._logger.LogInformation("L{CurrentDepth} {DirectoryPath} - possible saving {TotalSaving} [{SavingsPercentage}%]", currentDepth, directoryPath, FileSizeHelper.FormatBytes(totalSavingsSize), savingsPercentage);
                 }
                 else
                 {
-                    this._logger.LogInformation($"{currentDepth} {directoryPath} - no savings possible");
+                    this._logger.LogInformation("L{CurrentDepth} {DirectoryPath} - no savings possible", currentDepth, directoryPath);
                 }
 
                 //foreach (var compressSummaryReport in compressReports)
