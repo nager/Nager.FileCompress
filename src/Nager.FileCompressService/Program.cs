@@ -1,3 +1,4 @@
+using Nager.FileCompressService.Helpers;
 using Nager.FileCompressService.Jobs;
 using Nager.FileCompressService.Models;
 using Nager.FileCompressService.Optimizer;

@@ -111,9 +111,17 @@ namespace Nager.FileCompressService.Services
                     MaxDegreeOfParallelism = maxDegreeOfParallelism,
                     CancellationToken = cancellationToken,
                 },
-                async (file, cancellationToken) =>
+                async (filePath, cancellationToken) =>
                 {
-                    var fileReport = await CompressFileAsync(file, cancellationToken);
+                    var fileType = FileSignatureHelper.DetectFileType(filePath);
+                    if (fileType == FileType.Unknown)
+                    {
+                        this._logger.LogError("{Method} - Ignore {FilePath} unknown FileType", nameof(ProcessFilesAsync), filePath);
+
+                        return;
+                    }
+
+                    var fileReport = await this.CompressFileAsync(filePath, cancellationToken);
                     fileReports.Add(fileReport);
                 });
 
