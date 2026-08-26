@@ -5,6 +5,7 @@ using Nager.FileCompressService.Optimizer;
 using Nager.FileCompressService.Services;
 using Quartz;
 using Serilog;
+using Serilog.Events;
 using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Security.Principal;
@@ -90,12 +91,20 @@ try
 
     string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
     string logFilePath = Path.Combine(baseDirectory, "Logs", "log-.txt");
+    string errorLogFilePath = Path.Combine(baseDirectory, "Logs", "error-log-.txt");
 
     Log.Logger = new LoggerConfiguration()
         .ReadFrom.Configuration(builder.Configuration)
         .WriteTo.Console() // Optional: remove if you don't need console output
         .WriteTo.File(
             path: logFilePath,
+            rollingInterval: RollingInterval.Day,
+            retainedFileCountLimit: 31,
+            outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj}{NewLine}{Exception}"
+        )
+        .WriteTo.File(
+            path: errorLogFilePath,
+            restrictedToMinimumLevel: LogEventLevel.Error,
             rollingInterval: RollingInterval.Day,
             retainedFileCountLimit: 31,
             outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj}{NewLine}{Exception}"
