@@ -9,7 +9,7 @@ namespace Nager.FileCompressService.Services
         public SqliteFileCompressionHistoryService()
         {
             var baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            var dbPath = Path.Combine(baseDir, "compression_history.db");
+            var dbPath = Path.Combine(baseDir, "compression_history.sqlite");
 
             this._connectionString = new SqliteConnectionStringBuilder
             {
