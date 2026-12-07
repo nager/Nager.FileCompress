@@ -117,22 +117,25 @@ namespace Nager.FileCompressService.UnitTest
         }
 
         [TestMethod]
-        public async Task Jpeg_ExistingLargerOptimizedFile_IsReplacedCompletely()
+        public async Task KeepOriginalTrue_ExistingOptimizedFile_IsNotOverwritten()
         {
-            // Regression: File.OpenWrite did not truncate, old bytes remained at the end of the file
+            // e.g. a file of the user that happens to be named like this, or the result of an earlier run
             using var temp = new TempDirectory();
             var sourceFile = temp.Combine("photo.jpg");
             TestImageFactory.CreateLargeJpeg(sourceFile);
 
             var optimizedFile = temp.Combine("photo_optimized.jpg");
-            await File.WriteAllBytesAsync(optimizedFile, new byte[5_000_000]);
+            var existingBytes = new byte[5_000];
+            await File.WriteAllBytesAsync(optimizedFile, existingBytes);
+            var history = new InMemoryFileCompressionHistoryService();
 
             var options = ServiceFactory.CreateOptions(temp.Path, ImageOutputFormat.Jpeg, keepOriginal: true);
-            var summaries = await ServiceFactory.CreateService(options).RunAsync(options);
+            var summaries = await ServiceFactory.CreateService(options, history).RunAsync(options);
 
-            var optimizedSize = new FileInfo(optimizedFile).Length;
-            Assert.IsLessThan(new FileInfo(sourceFile).Length, optimizedSize);
-            Assert.AreEqual(optimizedSize, summaries.Sum(o => o.TotalCompressedSize));
+            CollectionAssert.AreEqual(new[] { "photo.jpg", "photo_optimized.jpg" }, temp.GetFileNames());
+            CollectionAssert.AreEqual(existingBytes, await File.ReadAllBytesAsync(optimizedFile));
+            Assert.AreEqual(0, summaries.Sum(o => o.TotalSavingsSize));
+            Assert.Contains(Path.GetFullPath(sourceFile), history.Skipped.Keys);
         }
 
         [TestMethod]
@@ -176,20 +179,59 @@ namespace Nager.FileCompressService.UnitTest
         }
 
         [TestMethod]
-        public async Task InvalidFiles_DoNotStopTheRun()
+        public async Task InvalidFiles_DoNotStopTheRun_AndAreSkippedUntilTheyChange()
         {
             using var temp = new TempDirectory();
             await File.WriteAllTextAsync(temp.Combine("a_text.jpg"), "this is not an image, just some text with a jpg extension");
             await File.WriteAllBytesAsync(temp.Combine("b_pdf.jpg"), [.. "%PDF-1.7"u8, .. new byte[500]]);
             await File.WriteAllBytesAsync(temp.Combine("c_broken.jpg"), [0xFF, 0xD8, 0xFF, .. new byte[1000]]);
             TestImageFactory.CreateLargeJpeg(temp.Combine("d_photo.jpg"));
+            var history = new InMemoryFileCompressionHistoryService();
 
             var options = ServiceFactory.CreateOptions(temp.Path, ImageOutputFormat.Jpeg, keepOriginal: true);
-            await ServiceFactory.CreateService(options).RunAsync(options);
+            await ServiceFactory.CreateService(options, history).RunAsync(options);
 
             CollectionAssert.AreEqual(
                 new[] { "a_text.jpg", "b_pdf.jpg", "c_broken.jpg", "d_photo.jpg", "d_photo_optimized.jpg" },
                 temp.GetFileNames());
+
+            // Not processed again every night
+            CollectionAssert.AreEquivalent(
+                new[] { "a_text.jpg", "b_pdf.jpg", "c_broken.jpg" },
+                history.Skipped.Keys.Select(Path.GetFileName).ToArray());
+            StringAssert.Contains(history.Skipped[Path.GetFullPath(temp.Combine("b_pdf.jpg"))], "Pdf");
+            StringAssert.Contains(history.Skipped[Path.GetFullPath(temp.Combine("c_broken.jpg"))], "cannot be processed");
+        }
+
+        [TestMethod]
+        public async Task Bmp_IsSkippedAsUnsupported()
+        {
+            // The libvips binaries have no BMP loader, a BMP must not be reported as broken image
+            using var temp = new TempDirectory();
+            var bmpFile = temp.Combine("image.bmp");
+            byte[] bmp = [0x42, 0x4D, 62, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0x13, 0x0B, 0, 0, 0x13, 0x0B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0];
+            await File.WriteAllBytesAsync(bmpFile, bmp);
+            var history = new InMemoryFileCompressionHistoryService();
+
+            var options = ServiceFactory.CreateOptions(temp.Path, ImageOutputFormat.Jpeg, keepOriginal: false, fileExtensions: [".bmp"]);
+            await ServiceFactory.CreateService(options, history).RunAsync(options);
+
+            CollectionAssert.AreEqual(bmp, await File.ReadAllBytesAsync(bmpFile));
+            Assert.AreEqual("Unsupported file type Bmp", history.Skipped[Path.GetFullPath(bmpFile)]);
+        }
+
+        [TestMethod]
+        public async Task InvalidFiles_AnalyzeOnly_HistoryIsNotChanged()
+        {
+            using var temp = new TempDirectory();
+            await File.WriteAllTextAsync(temp.Combine("a_text.jpg"), "this is not an image, just some text with a jpg extension");
+            await File.WriteAllBytesAsync(temp.Combine("c_broken.jpg"), [0xFF, 0xD8, 0xFF, .. new byte[1000]]);
+            var history = new InMemoryFileCompressionHistoryService();
+
+            var options = ServiceFactory.CreateOptions(temp.Path, ImageOutputFormat.Jpeg, keepOriginal: false, analyzeOnly: true);
+            await ServiceFactory.CreateService(options, history).RunAsync(options);
+
+            Assert.IsEmpty(history.Files);
         }
 
         [TestMethod]

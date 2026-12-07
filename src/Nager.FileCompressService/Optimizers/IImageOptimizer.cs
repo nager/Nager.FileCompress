@@ -9,6 +9,16 @@ namespace Nager.FileCompressService.Optimizer
     public interface IImageOptimizer
     {
         /// <summary>
+        /// Gets how many images the engine can process at the same time without overloading the CPU.
+        /// </summary>
+        /// <remarks>
+        /// The service processes up to this number of files in parallel. An engine that processes a single image
+        /// on one CPU core returns the number of CPU cores; an engine that already uses all CPU cores for a single image returns 1,
+        /// so the work is not parallelized a second time.
+        /// </remarks>
+        int MaxDegreeOfParallelism { get; }
+
+        /// <summary>
         /// Compresses a source image into the JPEG format asynchronously.
         /// </summary>
         /// <param name="inputPath">The absolute path to the source image file.</param>

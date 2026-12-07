@@ -12,9 +12,11 @@ namespace Nager.FileCompressService.Optimizer
     /// <list type="bullet">
     /// <item>The image is rotated according to its EXIF orientation; EXIF, XMP and ICC metadata are kept.</item>
     /// <item>JPEG is encoded with the mozjpeg optimizations (trellis quantization, optimized progressive scans).</item>
-    /// <item>Truncated images are rejected instead of being saved with a grey area.</item>
+    /// <item>Truncated images are rejected (<see cref="InvalidImageException"/>) instead of being saved with a grey area.</item>
     /// <item>Animated or multi-page images (GIF, WebP, TIFF) are skipped, only their first frame could be encoded.</item>
     /// <item>Transparent areas become white when encoding to JPEG.</item>
+    /// <item>Loaders that are not hardened against malicious files (e.g. SVG) are blocked.</item>
+    /// <item>Every image is processed on one CPU core, the service processes one file per CPU core in parallel.</item>
     /// </list>
     /// The source file is read into memory, so no file handle stays open while the original is replaced afterwards.
     /// </remarks>
@@ -31,6 +33,17 @@ namespace Nager.FileCompressService.Optimizer
             Cache.Max = 0;
             Cache.MaxFiles = 0;
             Cache.MaxMem = 0;
+
+            // libvips would start a thread pool with one thread per CPU core for every image. For decoding, rotating and
+            // encoding a photo almost all of the work runs on one core anyway (JPEG/WebP coding is sequential), so the
+            // parallelism comes from processing several files at the same time (see MaxDegreeOfParallelism).
+            // Measured with 4 cores and 12 photos (4000x3000): 1 file at a time with 4 libvips threads took 9.7 s (JPEG) / 12.6 s (WebP),
+            // 4 files at a time with 1 libvips thread each took 2.8 s / 3.3 s.
+            NetVips.NetVips.Concurrency = 1;
+
+            // Defense in depth: loaders that are not hardened against malicious files (e.g. SVG via librsvg) are blocked.
+            // The service only passes files with a JPEG, PNG, GIF, WebP or TIFF signature, all of them use trusted loaders.
+            NetVips.NetVips.BlockUntrusted = true;
         }
 
         /// <summary>
@@ -41,6 +54,10 @@ namespace Nager.FileCompressService.Optimizer
         {
             this._logger = logger;
         }
+
+        /// <inheritdoc/>
+        /// <remarks>libvips uses one thread per image (see the static constructor), so one file per CPU core is processed.</remarks>
+        public int MaxDegreeOfParallelism => Environment.ProcessorCount;
 
         /// <summary>
         /// Gets the version of the loaded libvips library (e.g. <c>8.18.8</c>).
@@ -125,9 +142,11 @@ namespace Nager.FileCompressService.Optimizer
 
             byte[] encoded;
 
-            // FailOn.Truncated: a truncated image must fail, by default libvips fills the missing part with grey
-            using (var image = VipsImage.NewFromBuffer(sourceBytes, failOn: Enums.FailOn.Truncated))
+            try
             {
+                // FailOn.Truncated: a truncated image must fail, by default libvips fills the missing part with grey
+                using var image = VipsImage.NewFromBuffer(sourceBytes, failOn: Enums.FailOn.Truncated);
+
                 var pageCount = GetPageCount(image);
                 if (pageCount > 1)
                 {
@@ -140,12 +159,17 @@ namespace Nager.FileCompressService.Optimizer
                 // Physically rotate the image according to the EXIF orientation (the orientation tag is reset)
                 using var rotated = image.Autorot();
 
+                // libvips decodes lazily, decoding errors (e.g. a truncated file) occur while encoding
                 encoded = outputFormat switch
                 {
                     ImageOutputFormat.Jpeg => EncodeJpeg(rotated, quality),
                     ImageOutputFormat.Webp => rotated.WebpsaveBuffer(q: quality),
                     _ => throw new NotSupportedException($"Output format {outputFormat} is not supported")
                 };
+            }
+            catch (VipsException exception)
+            {
+                throw new InvalidImageException($"The image cannot be processed: {exception.Message.Trim()}", exception);
             }
 
             using var encodedStream = new MemoryStream(encoded, writable: false);

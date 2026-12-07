@@ -187,16 +187,28 @@ namespace Nager.FileCompressService.UnitTest
     /// </summary>
     internal sealed class InMemoryFileCompressionHistoryService : IFileCompressionHistoryService
     {
-        private readonly ConcurrentDictionary<string, bool> _files = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, string?> _files = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>All processed files (compressed or skipped).</summary>
         public IReadOnlyCollection<string> Files => [.. this._files.Keys];
+
+        /// <summary>The skipped files with the reason.</summary>
+        public IReadOnlyDictionary<string, string> Skipped => this._files
+            .Where(entry => entry.Value is not null)
+            .ToDictionary(entry => entry.Key, entry => entry.Value!, StringComparer.OrdinalIgnoreCase);
 
         public Task<bool> IsCompressedAsync(string filePath, CancellationToken cancellationToken = default)
             => Task.FromResult(this._files.ContainsKey(System.IO.Path.GetFullPath(filePath)));
 
         public Task MarkAsCompressedAsync(string filePath, CancellationToken cancellationToken = default)
         {
-            this._files[System.IO.Path.GetFullPath(filePath)] = true;
+            this._files[System.IO.Path.GetFullPath(filePath)] = null;
+            return Task.CompletedTask;
+        }
+
+        public Task MarkAsSkippedAsync(string filePath, string reason, CancellationToken cancellationToken = default)
+        {
+            this._files[System.IO.Path.GetFullPath(filePath)] = reason;
             return Task.CompletedTask;
         }
 
@@ -236,12 +248,13 @@ namespace Nager.FileCompressService.UnitTest
 
         public static ImageCompressionService CreateService(
             FileProcessorOptions options,
-            IFileCompressionHistoryService? historyService = null)
+            IFileCompressionHistoryService? historyService = null,
+            IImageOptimizer? imageOptimizer = null)
         {
             return new ImageCompressionService(
                 NullLogger<ImageCompressionService>.Instance,
                 Options.Create(options),
-                new NetVipsImageOptimizer(NullLogger<NetVipsImageOptimizer>.Instance),
+                imageOptimizer ?? new NetVipsImageOptimizer(NullLogger<NetVipsImageOptimizer>.Instance),
                 historyService ?? new InMemoryFileCompressionHistoryService());
         }
 

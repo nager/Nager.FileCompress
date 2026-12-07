@@ -20,6 +20,42 @@ namespace Nager.FileCompressService.UnitTest
         }
 
         [TestMethod]
+        [OSCondition(ConditionMode.Exclude, OperatingSystems.Windows)]
+        public void Validate_NtfsAdsHistoryStore_OnLinuxOrMacOS_Fails()
+        {
+            // "photo.jpg:nagerfilecompress" would be created as a separate file
+            var options = CreateValidOptions();
+            options.HistoryStore = HistoryStore.NtfsAds;
+
+            var result = new FileProcessorOptionsValidator().Validate(null, options);
+            Assert.IsTrue(result.Failed);
+        }
+
+        [TestMethod]
+        [OSCondition(OperatingSystems.Windows)]
+        public void Validate_NtfsAdsHistoryStore_OnWindows_Succeeds()
+        {
+            var options = CreateValidOptions();
+            options.HistoryStore = HistoryStore.NtfsAds;
+
+            var result = new FileProcessorOptionsValidator().Validate(null, options);
+            Assert.IsTrue(result.Succeeded);
+        }
+
+        [TestMethod]
+        [DataRow("ntfsads", HistoryStore.NtfsAds)]
+        [DataRow("Sqlite", HistoryStore.Sqlite)]
+        public void Bind_HistoryStore_IsCaseInsensitive(string value, HistoryStore expected)
+        {
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["FileProcessor:HistoryStore"] = value })
+                .Build();
+
+            var options = configuration.GetSection(FileProcessorOptions.SectionName).Get<FileProcessorOptions>();
+            Assert.AreEqual(expected, options!.HistoryStore);
+        }
+
+        [TestMethod]
         [DataRow(0)]
         [DataRow(101)]
         public void Validate_InvalidQuality_Fails(int quality)
