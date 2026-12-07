@@ -22,6 +22,7 @@
 
         /// <summary>
         /// Gets or sets the combined size of all processed files after compression in bytes.
+        /// Files that were not (or would not be) replaced contribute their original size.
         /// </summary>
         public long TotalCompressedSize { get; set; }
 
@@ -31,16 +32,16 @@
         /// <value>
         /// The difference between <see cref="TotalSourceSize"/> and <see cref="TotalCompressedSize"/>.
         /// </value>
-        public long TotalSavingsSize => TotalCompressedSize == 0 ? 0 : TotalSourceSize - TotalCompressedSize;
+        public long TotalSavingsSize => TotalSourceSize - TotalCompressedSize;
 
         /// <summary>
         /// Gets the total percentage of storage space saved relative to the combined original file size.
         /// </summary>
         /// <value>
-        /// The overall reduction percentage rounded to two decimal places. 
+        /// The overall reduction percentage rounded to two decimal places.
         /// Returns 0 if <see cref="TotalSourceSize"/> is 0.
         /// </value>
-        public double TotalSavingsPercentage => TotalCompressedSize == 0
+        public double TotalSavingsPercentage => TotalSourceSize == 0
             ? 0
             : Math.Round((double)TotalSavingsSize / TotalSourceSize * 100, 2);
     }
