@@ -1,3 +1,4 @@
+using Nager.FileCompressService.Helpers;
 using Nager.FileCompressService.Models;
 
 namespace Nager.FileCompressService.Optimizer
@@ -16,14 +17,22 @@ namespace Nager.FileCompressService.Optimizer
         /// <param name="analyzeOnly">
         /// If set to <see langword="true"/>, the engine benchmarks the compression and returns metrics without writing the output file to disk.
         /// </param>
+        /// <param name="minimumSavingsPercentage">
+        /// The saving (in percent) that must be exceeded before the output file is written. Below this threshold
+        /// the result reports no saving (<see cref="CompressResult.CompressedSize"/> equals <see cref="CompressResult.SourceSize"/>).
+        /// </param>
+        /// <param name="cancellationToken">A token to cancel the operation.</param>
         /// <returns>
         /// A <see cref="Task{TResult}"/> wrapping a <see cref="CompressResult"/> that contains metadata about the original and compressed file sizes.
+        /// <see cref="CompressResult.NewFileCreated"/> is <see langword="true"/> only if the output file was written.
         /// </returns>
         Task<CompressResult> CompressJpegAsync(
             string inputPath,
             string outputPath,
             int quality = 80,
-            bool analyzeOnly = false);
+            bool analyzeOnly = false,
+            double minimumSavingsPercentage = CompressionHelper.DefaultMinimumSavingsPercentage,
+            CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Compresses a source image into the WebP format asynchronously.
@@ -34,14 +43,22 @@ namespace Nager.FileCompressService.Optimizer
         /// <param name="analyzeOnly">
         /// If set to <see langword="true"/>, the engine benchmarks the compression and returns metrics without writing the output file to disk.
         /// </param>
+        /// <param name="minimumSavingsPercentage">
+        /// The saving (in percent) that must be exceeded before the output file is written. Below this threshold
+        /// the result reports no saving (<see cref="CompressResult.CompressedSize"/> equals <see cref="CompressResult.SourceSize"/>).
+        /// </param>
+        /// <param name="cancellationToken">A token to cancel the operation.</param>
         /// <returns>
         /// A <see cref="Task{TResult}"/> wrapping a <see cref="CompressResult"/> that contains metadata about the original and compressed file sizes.
+        /// <see cref="CompressResult.NewFileCreated"/> is <see langword="true"/> only if the output file was written.
         /// </returns>
         Task<CompressResult> CompressWebpAsync(
             string inputPath,
             string outputPath,
             int quality = 80,
-            bool analyzeOnly = false);
+            bool analyzeOnly = false,
+            double minimumSavingsPercentage = CompressionHelper.DefaultMinimumSavingsPercentage,
+            CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Resizes and optimizes an image synchronously based on specified maximum dimensions and quality.

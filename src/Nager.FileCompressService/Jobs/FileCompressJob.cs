@@ -1,4 +1,5 @@
 ﻿using Microsoft.Extensions.Options;
+using Nager.FileCompressService.Helpers;
 using Nager.FileCompressService.Models;
 using Nager.FileCompressService.Services;
 using Quartz;
@@ -8,6 +9,11 @@ namespace Nager.FileCompressService.Jobs
     /// <summary>
     /// A Quartz.NET job that triggers the file compression service.
     /// </summary>
+    /// <remarks>
+    /// <see cref="DisallowConcurrentExecutionAttribute"/> prevents two runs from processing the same files at the same time,
+    /// e.g. if a run takes longer than the schedule interval or the startup trigger overlaps with the daily trigger.
+    /// </remarks>
+    [DisallowConcurrentExecution]
     public class FileCompressJob : IJob
     {
         private readonly ILogger<FileCompressJob> _logger;
@@ -19,6 +25,7 @@ namespace Nager.FileCompressService.Jobs
         /// </summary>
         /// <param name="logger">The logger instance used for logging the job execution status.</param>
         /// <param name="imageCompressService">The service responsible for executing the file compression operations.</param>
+        /// <param name="fileProcessorOptions">The file processor configuration.</param>
         public FileCompressJob(
             ILogger<FileCompressJob> logger,
             IImageCompressionService imageCompressService,
@@ -47,13 +54,35 @@ namespace Nager.FileCompressService.Jobs
                 return;
             }
 
-            await this._imageCompressService.ProcessDirectoryAsync(
-                this._fileProcessorOptions.SourceDirectory,
-                0,
-                this._fileProcessorOptions.ImageOptimizer.FileExtensions,
-                context.CancellationToken);
+            var sourceDirectory = this._fileProcessorOptions.SourceDirectory;
+            if (string.IsNullOrWhiteSpace(sourceDirectory) || !Directory.Exists(sourceDirectory))
+            {
+                // e.g. a network drive that is not available (yet), retried on the next schedule
+                this._logger.LogError("Source directory {SourceDirectory} does not exist or is not accessible", sourceDirectory);
+                return;
+            }
 
-            this._logger.LogInformation("Job done");
+            try
+            {
+                var summaries = await this._imageCompressService.ProcessDirectoryAsync(
+                    sourceDirectory,
+                    0,
+                    this._fileProcessorOptions.ImageOptimizer.FileExtensions,
+                    context.CancellationToken);
+
+                var totalSavingsSize = summaries.Sum(o => o.TotalSavingsSize);
+                this._logger.LogInformation("Job done, {Mode} {TotalSaving}",
+                    this._fileProcessorOptions.AnalyzeOnly ? "possible saving" : "saved",
+                    FileSizeHelper.FormatBytes(totalSavingsSize));
+            }
+            catch (OperationCanceledException) when (context.CancellationToken.IsCancellationRequested)
+            {
+                this._logger.LogWarning("Job cancelled");
+            }
+            catch (Exception exception)
+            {
+                this._logger.LogError(exception, "Job failed");
+            }
         }
     }
 }

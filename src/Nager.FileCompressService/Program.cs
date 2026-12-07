@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Options;
 using Nager.FileCompressService.Helpers;
 using Nager.FileCompressService.Jobs;
 using Nager.FileCompressService.Models;
@@ -10,22 +11,9 @@ using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 
-if (args.Length > 0)
+// Setup commands (e.g. /install). Other arguments (e.g. --FileProcessor:AnalyzeOnly=true) are passed to the host configuration.
+if (args.Length > 0 && args[0].StartsWith('/'))
 {
-    if (!OperatingSystem.IsWindows())
-    {
-        return;
-    }
-
-    [SupportedOSPlatform("windows")]
-    static bool IsAdministrator()
-    {
-        using var identity = WindowsIdentity.GetCurrent();
-        var principal = new WindowsPrincipal(identity);
-        return principal.IsInRole(WindowsBuiltInRole.Administrator);
-    }
-
-    var exePath = Process.GetCurrentProcess().MainModule!.FileName;
     var serviceName = "Nager.FileCompressService";
 
     static void showHelp()
@@ -47,41 +35,91 @@ if (args.Length > 0)
                 """);
     }
 
-    if (args[0].Equals("/?", StringComparison.OrdinalIgnoreCase))
+    var command = args[0].ToLowerInvariant();
+
+    if (command is "/?" or "/help")
     {
         showHelp();
         return;
     }
-    else if (args[0].Equals("/help", StringComparison.OrdinalIgnoreCase))
+
+    if (command is not ("/install" or "/uninstall"))
     {
+        Console.WriteLine($"Unknown option '{args[0]}'.");
         showHelp();
+        Environment.ExitCode = 1;
         return;
     }
-    else if (args[0].Equals("/install", StringComparison.OrdinalIgnoreCase))
+
+    if (!OperatingSystem.IsWindows())
     {
-        if (!IsAdministrator())
-        {
-            Console.WriteLine("Administrator privileges are required to run this command.");
-            return;
-        }
+        Console.WriteLine("/install and /uninstall are only supported on Windows.");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    if (!IsAdministrator())
+    {
+        Console.WriteLine("Administrator privileges are required to run this command.");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    if (command == "/install")
+    {
+        var exePath = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule!.FileName;
 
         // Register and start the service
-        Process.Start("sc.exe", $"create \"{serviceName}\" binPath= \"{exePath}\" start= auto")?.WaitForExit();
-        Process.Start("sc.exe", $"start \"{serviceName}\"")?.WaitForExit();
-        return;
-    }
-    else if (args[0].Equals("/uninstall", StringComparison.OrdinalIgnoreCase))
-    {
-        if (!IsAdministrator())
+        if (RunServiceControl(ServiceInstallHelper.BuildCreateArguments(serviceName, exePath)) == 0)
         {
-            Console.WriteLine("Administrator privileges are required to run this command.");
-            return;
+            RunServiceControl(ServiceInstallHelper.BuildStartArguments(serviceName));
         }
 
-        // Stop and delete the service
-        Process.Start("sc.exe", $"stop \"{serviceName}\"")?.WaitForExit();
-        Process.Start("sc.exe", $"delete \"{serviceName}\"")?.WaitForExit();
         return;
+    }
+
+    // Stop and delete the service
+    RunServiceControl(ServiceInstallHelper.BuildStopArguments(serviceName));
+    RunServiceControl(ServiceInstallHelper.BuildDeleteArguments(serviceName));
+    return;
+
+    [SupportedOSPlatform("windows")]
+    static bool IsAdministrator()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var principal = new WindowsPrincipal(identity);
+        return principal.IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    static int RunServiceControl(string[] arguments)
+    {
+        var startInfo = new ProcessStartInfo("sc.exe")
+        {
+            UseShellExecute = false
+        };
+
+        // ArgumentList escapes every argument correctly (e.g. the quoted binPath)
+        foreach (var argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        using var process = Process.Start(startInfo);
+        if (process is null)
+        {
+            Console.WriteLine("sc.exe could not be started.");
+            Environment.ExitCode = 1;
+            return -1;
+        }
+
+        process.WaitForExit();
+        if (process.ExitCode != 0)
+        {
+            Console.WriteLine($"sc.exe {arguments[0]} failed with exit code {process.ExitCode}.");
+            Environment.ExitCode = process.ExitCode;
+        }
+
+        return process.ExitCode;
     }
 }
 
@@ -119,14 +157,15 @@ try
         options.ServiceName = "Nager File Compress Service";
     });
 
-    builder.Services.Configure<FileProcessorOptions>(
-        builder.Configuration.GetSection(FileProcessorOptions.SectionName)
-    );
+    builder.Services
+        .AddOptions<FileProcessorOptions>()
+        .Bind(builder.Configuration.GetSection(FileProcessorOptions.SectionName))
+        .ValidateOnStart();
+    builder.Services.AddSingleton<IValidateOptions<FileProcessorOptions>, FileProcessorOptionsValidator>();
 
-    builder.Services.AddTransient<IImageOptimizer, ImageSharpImageOptimizer>();
-    //builder.Services.AddTransient<IImageOpimizer, SkiaImageOpimizer>();
-    //builder.Services.AddTransient<IFileCompressionHistoryService, NtfsAdsFileCompressionHistoryService>();
-    builder.Services.AddTransient<IFileCompressionHistoryService, SqliteFileCompressionHistoryService>();
+    builder.Services.AddSingleton<IImageOptimizer, NetVipsImageOptimizer>();
+    //builder.Services.AddSingleton<IFileCompressionHistoryService, NtfsAdsFileCompressionHistoryService>();
+    builder.Services.AddSingleton<IFileCompressionHistoryService>(_ => new SqliteFileCompressionHistoryService());
     builder.Services.AddTransient<IImageCompressionService, ImageCompressionService>();
 
     builder.Services.AddQuartz(q =>
@@ -156,9 +195,16 @@ try
 
     var host = builder.Build();
 
+    // libvips writes warnings to stderr, which is not visible for a Windows Service
+    LibvipsLogForwarder.Forward(host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("libvips"));
+
+    // Fails here (logged as fatal) if the native libvips library cannot be loaded
+    var imageEngineInfo = $"libvips {NetVipsImageOptimizer.LibraryVersion}";
+
     // --- CONFIGURATION LOGGING ---
     var logger = host.Services.GetRequiredService<ILogger<Program>>();
-    var options = host.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<FileProcessorOptions>>().Value;
+    // Throws an OptionsValidationException with all configuration errors
+    var options = host.Services.GetRequiredService<IOptions<FileProcessorOptions>>().Value;
 
     var actualParallelism = options.MaxDegreeOfParallelism == 0
         ? $"{Environment.ProcessorCount} (Auto-detected based on CPU cores)"
@@ -166,7 +212,8 @@ try
 
     string extensionsInfo = "None configured";
     string qualityInfo = "N/A";
-    string formatInfo = "Keep Original Format";
+    string formatInfo = "NOT SET";
+    string minimumSavingsInfo = "N/A";
     string keepInfo = "No (Original files will be DELETED after processing!)";
 
     if (options.ImageOptimizer != null)
@@ -180,10 +227,12 @@ try
 
         qualityInfo = $"{opt.Quality}%";
 
-        if (!string.IsNullOrWhiteSpace(opt.OutputFormat))
+        if (opt.OutputFormat is not null)
         {
-            formatInfo = opt.OutputFormat.ToUpperInvariant();
+            formatInfo = opt.OutputFormat.Value.ToString().ToUpperInvariant();
         }
+
+        minimumSavingsInfo = $"> {opt.MinimumSavingsPercentage}%";
 
         if (opt.KeepOriginal)
         {
@@ -200,22 +249,32 @@ try
         " [Max Parallelism]        {Parallelism}\n" +
         "----------------------------------------------------------------------\n" +
         " Engine Settings (ImageOptimizer):\n" +
+        " [Image Engine]           {ImageEngine}\n" +
         " [Target Extensions]      {Extensions}\n" +
         " [Compression Quality]    {Quality}\n" +
         " [Output Format]          {OutputFormat}\n" +
-        " [Keep Originals]        {KeepOriginal}\n" +
+        " [Minimum Savings]        {MinimumSavings}\n" +
+        " [Keep Originals]         {KeepOriginal}\n" +
         "======================================================================",
         options.AnalyzeOnly ? "ANALYZE ONLY (Dry Run - No files will be modified)" : "PRODUCTION (Files will be optimized)",
         string.IsNullOrEmpty(options.SourceDirectory) ? "NOT SET (Service might fail)" : options.SourceDirectory,
         actualParallelism,
+        imageEngineInfo,
         extensionsInfo,
         qualityInfo,
         formatInfo,
+        minimumSavingsInfo,
         keepInfo
     );
     // --- CONFIGURATION LOGGING END ---
 
     host.Run();
+}
+catch (Exception exception)
+{
+    Log.Fatal(exception, "Service terminated unexpectedly");
+    Console.Error.WriteLine(exception.Message);
+    Environment.ExitCode = 1;
 }
 finally
 {

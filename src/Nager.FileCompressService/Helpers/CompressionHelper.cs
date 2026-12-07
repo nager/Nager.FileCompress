@@ -6,6 +6,11 @@
     public static class CompressionHelper
     {
         /// <summary>
+        /// The default minimum saving (in percent) an optimized file must reach before it is written.
+        /// </summary>
+        public const double DefaultMinimumSavingsPercentage = 20;
+
+        /// <summary>
         /// Calculates the compressed size as a percentage of the original size.
         /// </summary>
         /// <param name="originalSize">The original file size in bytes.</param>

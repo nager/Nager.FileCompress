@@ -12,6 +12,25 @@ namespace Nager.FileCompressService.Services
     /// </summary>
     public class ImageCompressionService : IImageCompressionService
     {
+        /// <summary>
+        /// The suffix of the optimized file that is written next to the original.
+        /// </summary>
+        public const string OptimizedSuffix = "_optimized";
+
+        private static readonly HashSet<FileType> SupportedImageTypes =
+        [
+            FileType.Jpeg,
+            FileType.Png,
+            FileType.Gif,
+            FileType.Bmp,
+            FileType.Webp,
+            FileType.Tiff
+        ];
+
+        private static readonly StringComparison PathComparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
         private readonly ILogger<ImageCompressionService> _logger;
         private readonly FileProcessorOptions _options;
         private readonly IImageOptimizer _imageOptimizer;
@@ -24,7 +43,7 @@ namespace Nager.FileCompressService.Services
         /// <param name="logger">The logger instance used for tracking the processing execution.</param>
         /// <param name="options">The options accessor containing configuration for directory paths, parallelism, and compression criteria.</param>
         /// <param name="imageOptimizer">The optimization engine responsible for executing the compression algorithms.</param>
-        /// <param name="fileCompressionHistoryService">The optimization engine responsible for executing the compression algorithms.</param>
+        /// <param name="fileCompressionHistoryService">The service that remembers which files were already processed.</param>
         public ImageCompressionService(
             ILogger<ImageCompressionService> logger,
             IOptions<FileProcessorOptions> options,
@@ -40,8 +59,11 @@ namespace Nager.FileCompressService.Services
             {
                 MatchCasing = MatchCasing.CaseInsensitive,
                 ReturnSpecialDirectories = false,
-                IgnoreInaccessible = true,               // Skips inaccessible folders without throwing an exception
-                AttributesToSkip = FileAttributes.System // Skips system files, e.g. hidden system files
+                IgnoreInaccessible = true, // Skips inaccessible folders without throwing an exception
+                RecurseSubdirectories = false,
+                // System: skips system files and folders (e.g. "System Volume Information")
+                // ReparsePoint: never follow junctions/symbolic links out of the source directory (and avoids endless loops)
+                AttributesToSkip = FileAttributes.System | FileAttributes.ReparsePoint
             };
         }
 
@@ -62,8 +84,7 @@ namespace Nager.FileCompressService.Services
             var compressSummaryFiles = await this.ProcessFilesAsync(directoryPath, fileExtensions, cancellationToken);
             compressReports.AddRange(compressSummaryFiles);
 
-            var directories = Directory.EnumerateDirectories(directoryPath);
-            foreach (var directory in directories)
+            foreach (var directory in this.GetSubDirectories(directoryPath))
             {
                 var compressSummaryDirectory = await this.ProcessDirectoryAsync(directory, currentDepth + 1, fileExtensions, cancellationToken);
                 compressReports.AddRange(compressSummaryDirectory);
@@ -73,24 +94,60 @@ namespace Nager.FileCompressService.Services
             {
                 var totalSavingsSize = compressReports.Sum(o => o.TotalSavingsSize);
                 var totalSourceSize = compressReports.Sum(o => o.TotalSourceSize);
-                var savingsPercentage = Math.Round((double)totalSavingsSize / totalSourceSize * 100, 2);
+                var savingsPercentage = totalSourceSize == 0
+                    ? 0
+                    : Math.Round((double)totalSavingsSize / totalSourceSize * 100, 2);
+
+                var mode = this._options.AnalyzeOnly ? "possible saving" : "saved";
 
                 if (savingsPercentage > 0)
                 {
-                    this._logger.LogInformation("L{CurrentDepth} {DirectoryPath} - possible saving {TotalSaving} [{SavingsPercentage}%]", currentDepth, directoryPath, FileSizeHelper.FormatBytes(totalSavingsSize), savingsPercentage);
+                    this._logger.LogInformation("L{CurrentDepth} {DirectoryPath} - {Mode} {TotalSaving} [{SavingsPercentage}%]", currentDepth, directoryPath, mode, FileSizeHelper.FormatBytes(totalSavingsSize), savingsPercentage);
                 }
                 else
                 {
-                    this._logger.LogInformation("L{CurrentDepth} {DirectoryPath} - no savings possible", currentDepth, directoryPath);
+                    this._logger.LogInformation("L{CurrentDepth} {DirectoryPath} - no savings", currentDepth, directoryPath);
                 }
-
-                //foreach (var compressSummaryReport in compressReports)
-                //{
-                //    this._logger.LogInformation($"{compressSummaryReport.CompressDescription} - {currentDepth} {compressSummaryReport.Path} - possible saving {FileSizeHelper.FormatBytes(compressSummaryReport.TotalSavingsSize)} [{compressSummaryReport.TotalSavingsPercentage}%]");
-                //}
             }
 
             return [.. compressReports];
+        }
+
+        private string[] GetSubDirectories(string directoryPath)
+        {
+            try
+            {
+                return [.. Directory.EnumerateDirectories(directoryPath, "*", this._enumerationOptions)];
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                this._logger.LogWarning(exception, "{Method} - Cannot read sub directories of {DirectoryPath}", nameof(GetSubDirectories), directoryPath);
+                return [];
+            }
+        }
+
+        private string[] GetFiles(string directoryPath, string[] fileExtensions)
+        {
+            var normalizedExtensions = new HashSet<string>(
+                fileExtensions
+                    .Where(extension => !string.IsNullOrWhiteSpace(extension))
+                    .Select(extension => extension.Trim())
+                    .Select(extension => extension.StartsWith('.') ? extension : $".{extension}"),
+                StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                // Materialize the list before processing: the processing creates and renames files in the same directory,
+                // a lazy enumeration could otherwise return the freshly created files as well.
+                return [.. Directory.EnumerateFiles(directoryPath, "*", this._enumerationOptions)
+                    .Where(file => normalizedExtensions.Contains(Path.GetExtension(file)))
+                    .Where(file => !Path.GetFileNameWithoutExtension(file).EndsWith(OptimizedSuffix, StringComparison.OrdinalIgnoreCase))];
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                this._logger.LogWarning(exception, "{Method} - Cannot read files of {DirectoryPath}", nameof(GetFiles), directoryPath);
+                return [];
+            }
         }
 
         private async Task<CompressSummary[]> ProcessFilesAsync(
@@ -100,12 +157,17 @@ namespace Nager.FileCompressService.Services
         {
             this._logger.LogDebug("{Method} - Process - {DirectoryPath}", nameof(ProcessFilesAsync), directoryPath);
 
+            var files = this.GetFiles(directoryPath, fileExtensions);
+            if (files.Length == 0)
+            {
+                return [];
+            }
+
             var maxDegreeOfParallelism = this._options.MaxDegreeOfParallelism == 0 ? Environment.ProcessorCount : this._options.MaxDegreeOfParallelism;
             var fileReports = new ConcurrentBag<FileReport>();
 
             await Parallel.ForEachAsync(
-                Directory.EnumerateFiles(directoryPath, "*", this._enumerationOptions)
-                .Where(file => fileExtensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase)),
+                files,
                 new ParallelOptions
                 {
                     MaxDegreeOfParallelism = maxDegreeOfParallelism,
@@ -113,14 +175,7 @@ namespace Nager.FileCompressService.Services
                 },
                 async (filePath, cancellationToken) =>
                 {
-                    var fileType = FileSignatureHelper.DetectFileType(filePath);
-                    if (fileType == FileType.Unknown)
-                    {
-                        this._logger.LogError("{Method} - Ignore {FilePath} unknown FileType", nameof(ProcessFilesAsync), filePath);
-
-                        return;
-                    }
-
+                    // CompressFileAsync never throws (except on cancellation), a single broken file must not stop the run
                     var fileReport = await this.CompressFileAsync(filePath, cancellationToken);
                     fileReports.Add(fileReport);
                 });
@@ -153,152 +208,70 @@ namespace Nager.FileCompressService.Services
         /// <param name="cancellationToken">A token to monitor for cancellation requests during lengthy compression IO operations.</param>
         /// <returns>A <see cref="FileReport"/> containing details about the operation metrics and compression ratios.</returns>
         /// <remarks>
-        /// If <see cref="FileProcessorOptions.AnalyzeOnly"/> is active, this method performs mock runs for both JPEG and WebP to collect benchmarks.
-        /// Otherwise, it acts upon the configured <see cref="ImageOptimizerOptions.OutputFormat"/> and writes an indicator stream to NTFS ADS to prevent re-processing.
+        /// <para>If <see cref="FileProcessorOptions.AnalyzeOnly"/> is active, the compression is only simulated in memory.</para>
+        /// <para>
+        /// Otherwise the optimized image is written next to the original (<c>name_optimized.ext</c>). If
+        /// <see cref="ImageOptimizer.KeepOriginal"/> is <see langword="false"/>, the original is replaced afterwards:
+        /// if the format does not change, the optimized file atomically replaces the original under the original file name;
+        /// if the format changes, the optimized file gets the original name with the new extension and the original is deleted
+        /// only after that rename succeeded. An existing file with that name is never overwritten.
+        /// </para>
         /// </remarks>
         private async Task<FileReport> CompressFileAsync(
             string filePath,
             CancellationToken cancellationToken)
         {
+            // Set as soon as this run has written an optimized file that still has to be moved or kept;
+            // if processing stops before that, the file is removed again in finally.
+            string? pendingOptimizedFilePath = null;
+
             try
             {
                 var directoryPath = Path.GetDirectoryName(filePath);
-                if (string.IsNullOrWhiteSpace(directoryPath))
+                var imageOptimizer = this._options.ImageOptimizer;
+                if (string.IsNullOrWhiteSpace(directoryPath) ||
+                    imageOptimizer?.OutputFormat is not ImageOutputFormat outputFormat)
                 {
-                    return new FileReport
-                    {
-                        FilePath = filePath
-                    };
+                    return new FileReport { FilePath = filePath };
                 }
 
-                if (this._options.ImageOptimizer is null)
+                var fileType = FileSignatureHelper.DetectFileType(filePath);
+                if (!SupportedImageTypes.Contains(fileType))
                 {
-                    return new FileReport
-                    {
-                        FilePath = filePath
-                    };
+                    this._logger.LogWarning("{Method} - Ignore {FilePath}, unsupported file type {FileType}", nameof(CompressFileAsync), filePath, fileType);
+                    return new FileReport { FilePath = filePath };
                 }
 
                 var fileName = Path.GetFileNameWithoutExtension(filePath);
-                var outputFilePathWithoutExtension = Path.Combine(directoryPath, $"{fileName}");
+                var targetExtension = GetTargetExtension(outputFormat);
+                var optimizedFilePath = Path.Combine(directoryPath, $"{fileName}{OptimizedSuffix}{targetExtension}");
 
                 if (this._options.AnalyzeOnly)
                 {
-                    var stopwatch = new Stopwatch();
+                    var stopwatch = Stopwatch.StartNew();
+                    var analyzeResult = await this.CompressAsync(outputFormat, filePath, optimizedFilePath, analyzeOnly: true, cancellationToken);
+                    stopwatch.Stop();
 
-                    stopwatch.Start();
-
-                    if (this._options.ImageOptimizer.OutputFormat == "webp")
-                    {
-                        var compressResult = await this._imageOptimizer.CompressWebpAsync(
-                            filePath,
-                            $"{outputFilePathWithoutExtension}_analyzeonly.webp",
-                            quality: this._options.ImageOptimizer.Quality,
-                            analyzeOnly: true);
-
-                        stopwatch.Stop();
-                        var compressionTime = stopwatch.Elapsed.TotalMilliseconds;
-
-                        this._logger.LogDebug("{Method} - {FilePath}, webp compression time:{CompressionTime:0} ms", nameof(CompressFileAsync), filePath, compressionTime);
-
-                        return new FileReport
-                        {
-                            FilePath = filePath,
-                            CompressResults = [compressResult]
-                        };
-                    }
-                    else if (this._options.ImageOptimizer.OutputFormat == "jpeg")
-                    {
-                        var compressResult = await this._imageOptimizer.CompressJpegAsync(
-                            filePath,
-                            $"{outputFilePathWithoutExtension}_analyzeonly.jpg",
-                            quality: this._options.ImageOptimizer.Quality,
-                            analyzeOnly: true);
-
-                        stopwatch.Stop();
-                        var compressionTime = stopwatch.Elapsed.TotalMilliseconds;
-
-                        this._logger.LogDebug("{Method} - {FilePath}, jpeg compression time:{CompressionTime:0} ms", nameof(CompressFileAsync), filePath, compressionTime);
-
-                        return new FileReport
-                        {
-                            FilePath = filePath,
-                            CompressResults = [compressResult]
-                        };
-                    }
+                    this._logger.LogDebug("{Method} - {FilePath}, {OutputFormat} compression time:{CompressionTime:0} ms", nameof(CompressFileAsync), filePath, outputFormat, stopwatch.Elapsed.TotalMilliseconds);
 
                     return new FileReport
                     {
-                        FilePath = filePath
+                        FilePath = filePath,
+                        CompressResults = [analyzeResult]
                     };
                 }
 
                 if (await this._fileCompressionHistoryService.IsCompressedAsync(filePath, cancellationToken))
                 {
-                    return new FileReport
-                    {
-                        FilePath = filePath
-                    };
+                    return new FileReport { FilePath = filePath };
                 }
 
-                var optimizedSuffix = "_optimized";
+                var compressResult = await this.CompressAsync(outputFormat, filePath, optimizedFilePath, analyzeOnly: false, cancellationToken);
 
-                if (this._options.ImageOptimizer.OutputFormat == "webp")
+                if (!compressResult.NewFileCreated)
                 {
-                    var newImagePath = $"{outputFilePathWithoutExtension}{optimizedSuffix}.webp";
-
-                    var compressResult = await this._imageOptimizer.CompressWebpAsync(
-                        filePath,
-                        newImagePath,
-                        quality: this._options.ImageOptimizer.Quality,
-                        analyzeOnly: this._options.AnalyzeOnly);
-
+                    // Not worth it, remember the decision so the file is not processed again every night
                     await this._fileCompressionHistoryService.MarkAsCompressedAsync(filePath, cancellationToken);
-                    await this._fileCompressionHistoryService.MarkAsCompressedAsync(newImagePath, cancellationToken);
-
-                    if (this._options.ImageOptimizer.KeepOriginal == false)
-                    {
-                        File.Delete(filePath);
-
-                        var movePath = Path.Combine(
-                            Path.GetDirectoryName(newImagePath)!,
-                            fileName + Path.GetExtension(newImagePath)
-                        );
-
-                        File.Move(newImagePath, movePath);
-                    }
-
-                    return new FileReport
-                    {
-                        FilePath = filePath,
-                        CompressResults = [compressResult]
-                    };
-                }
-                else if (this._options.ImageOptimizer.OutputFormat == "jpeg")
-                {
-                    var newImagePath = $"{outputFilePathWithoutExtension}{optimizedSuffix}.jpg";
-
-                    var compressResult = await this._imageOptimizer.CompressJpegAsync(
-                        filePath,
-                        newImagePath,
-                        quality: this._options.ImageOptimizer.Quality,
-                        analyzeOnly: this._options.AnalyzeOnly);
-
-                    await this._fileCompressionHistoryService.MarkAsCompressedAsync(filePath, cancellationToken);
-                    await this._fileCompressionHistoryService.MarkAsCompressedAsync(newImagePath, cancellationToken);
-
-                    if (this._options.ImageOptimizer.KeepOriginal == false &&
-                        compressResult.NewFileCreated)
-                    {
-                        File.Delete(filePath);
-
-                        var movePath = Path.Combine(
-                            Path.GetDirectoryName(newImagePath)!,
-                            fileName + Path.GetExtension(newImagePath)
-                        );
-
-                        File.Move(newImagePath, movePath);
-                    }
 
                     return new FileReport
                     {
@@ -307,12 +280,154 @@ namespace Nager.FileCompressService.Services
                     };
                 }
 
-                return new FileReport { FilePath = filePath };
+                pendingOptimizedFilePath = optimizedFilePath;
+
+                if (imageOptimizer.KeepOriginal)
+                {
+                    pendingOptimizedFilePath = null;
+                    await this._fileCompressionHistoryService.MarkAsCompressedAsync(filePath, cancellationToken);
+                    await this._fileCompressionHistoryService.MarkAsCompressedAsync(optimizedFilePath, cancellationToken);
+
+                    return new FileReport
+                    {
+                        FilePath = filePath,
+                        CompressResults = [compressResult]
+                    };
+                }
+
+                var finalFilePath = GetFinalFilePath(filePath, fileType, outputFormat);
+
+                if (string.Equals(Path.GetFullPath(finalFilePath), Path.GetFullPath(filePath), PathComparison))
+                {
+                    // Same format: replace the original in a single step, the original stays untouched if this fails
+                    File.Move(optimizedFilePath, filePath, overwrite: true);
+                    pendingOptimizedFilePath = null;
+                }
+                else
+                {
+                    if (File.Exists(finalFilePath))
+                    {
+                        this._logger.LogWarning("{Method} - Keep {FilePath}, target {FinalFilePath} already exists", nameof(CompressFileAsync), filePath, finalFilePath);
+
+                        // The optimized file is removed in finally, the original stays untouched, retried on the next run
+                        return new FileReport
+                        {
+                            FilePath = filePath,
+                            CompressResults = [NoSavings(compressResult)]
+                        };
+                    }
+
+                    // Format change: first bring the new file into place, only then delete the original
+                    File.Move(optimizedFilePath, finalFilePath, overwrite: false);
+                    pendingOptimizedFilePath = null;
+
+                    File.Delete(filePath);
+                }
+
+                await this._fileCompressionHistoryService.MarkAsCompressedAsync(finalFilePath, cancellationToken);
+
+                return new FileReport
+                {
+                    FilePath = filePath,
+                    CompressResults = [compressResult]
+                };
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception exception)
             {
                 this._logger.LogError(exception, "{Method} - Error process image, path:{FilePath}", nameof(CompressFileAsync), filePath);
                 return new FileReport { FilePath = filePath };
+            }
+            finally
+            {
+                if (pendingOptimizedFilePath is not null)
+                {
+                    this.TryDeleteFile(pendingOptimizedFilePath);
+                }
+            }
+        }
+
+        private Task<CompressResult> CompressAsync(
+            ImageOutputFormat outputFormat,
+            string filePath,
+            string outputFilePath,
+            bool analyzeOnly,
+            CancellationToken cancellationToken)
+        {
+            var imageOptimizer = this._options.ImageOptimizer!;
+
+            return outputFormat switch
+            {
+                ImageOutputFormat.Webp => this._imageOptimizer.CompressWebpAsync(
+                    filePath,
+                    outputFilePath,
+                    quality: imageOptimizer.Quality,
+                    analyzeOnly: analyzeOnly,
+                    minimumSavingsPercentage: imageOptimizer.MinimumSavingsPercentage,
+                    cancellationToken: cancellationToken),
+                ImageOutputFormat.Jpeg => this._imageOptimizer.CompressJpegAsync(
+                    filePath,
+                    outputFilePath,
+                    quality: imageOptimizer.Quality,
+                    analyzeOnly: analyzeOnly,
+                    minimumSavingsPercentage: imageOptimizer.MinimumSavingsPercentage,
+                    cancellationToken: cancellationToken),
+                _ => throw new NotSupportedException($"Output format {outputFormat} is not supported")
+            };
+        }
+
+        private static string GetTargetExtension(ImageOutputFormat outputFormat)
+        {
+            return outputFormat switch
+            {
+                ImageOutputFormat.Webp => ".webp",
+                ImageOutputFormat.Jpeg => ".jpg",
+                _ => throw new NotSupportedException($"Output format {outputFormat} is not supported")
+            };
+        }
+
+        /// <summary>
+        /// Gets the path the optimized file gets when the original is replaced.
+        /// The original file name (including the spelling of its extension, e.g. <c>.JPEG</c>) is kept
+        /// if the format does not change; otherwise the extension of the new format is used.
+        /// </summary>
+        private static string GetFinalFilePath(string filePath, FileType sourceFileType, ImageOutputFormat outputFormat)
+        {
+            var sameFormat = (sourceFileType, outputFormat) switch
+            {
+                (FileType.Jpeg, ImageOutputFormat.Jpeg) => true,
+                (FileType.Webp, ImageOutputFormat.Webp) => true,
+                _ => false
+            };
+
+            return sameFormat
+                ? filePath
+                : Path.ChangeExtension(filePath, GetTargetExtension(outputFormat));
+        }
+
+        private static CompressResult NoSavings(CompressResult compressResult)
+        {
+            return new CompressResult
+            {
+                CompressDescription = compressResult.CompressDescription,
+                SourceSize = compressResult.SourceSize,
+                CompressedSize = compressResult.SourceSize,
+                NewFileCreated = false
+            };
+        }
+
+        private void TryDeleteFile(string filePath)
+        {
+            try
+            {
+                File.Delete(filePath);
+            }
+            catch (Exception exception)
+            {
+                this._logger.LogWarning(exception, "{Method} - Cannot remove temporary file {FilePath}", nameof(TryDeleteFile), filePath);
             }
         }
     }

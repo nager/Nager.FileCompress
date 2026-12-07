@@ -2,18 +2,34 @@
 
 namespace Nager.FileCompressService.Services
 {
+    /// <summary>
+    /// Stores the compression history in a SQLite database next to the executable.
+    /// </summary>
+    /// <remarks>
+    /// Register this service as singleton, the database is initialized once in the constructor.
+    /// </remarks>
     public class SqliteFileCompressionHistoryService : IFileCompressionHistoryService
     {
         private readonly string _connectionString;
 
+        /// <summary>
+        /// Initializes a new instance using <c>compression_history.sqlite</c> in the application directory.
+        /// </summary>
         public SqliteFileCompressionHistoryService()
+            : this(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "compression_history.sqlite"))
         {
-            var baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            var dbPath = Path.Combine(baseDir, "compression_history.sqlite");
+        }
 
+        /// <summary>
+        /// Initializes a new instance using the given database file.
+        /// </summary>
+        /// <param name="dbPath">The path of the SQLite database file.</param>
+        public SqliteFileCompressionHistoryService(string dbPath)
+        {
             this._connectionString = new SqliteConnectionStringBuilder
             {
-                DataSource = dbPath
+                DataSource = dbPath,
+                DefaultTimeout = 60 // Seconds to wait for a lock held by a parallel writer
             }.ToString();
 
             this.InitializeDatabase();
@@ -24,9 +40,11 @@ namespace Nager.FileCompressService.Services
             using var connection = new SqliteConnection(this._connectionString);
             connection.Open();
 
-            var command = connection.CreateCommand();
+            using var command = connection.CreateCommand();
 
+            // WAL allows readers and a writer at the same time (files are processed in parallel)
             command.CommandText = @"
+            PRAGMA journal_mode = WAL;
             CREATE TABLE IF NOT EXISTS CompressionHistory (
                 FilePath TEXT PRIMARY KEY,
                 CompressedAt TEXT NOT NULL
@@ -35,14 +53,15 @@ namespace Nager.FileCompressService.Services
             command.ExecuteNonQuery();
         }
 
+        /// <inheritdoc/>
         public async Task<bool> IsCompressedAsync(
             string filePath,
             CancellationToken cancellationToken = default)
         {
-            using var connection = new SqliteConnection(this._connectionString);
+            await using var connection = new SqliteConnection(this._connectionString);
             await connection.OpenAsync(cancellationToken);
 
-            var command = connection.CreateCommand();
+            await using var command = connection.CreateCommand();
             command.CommandText = "SELECT COUNT(1) FROM CompressionHistory WHERE FilePath = $filePath;";
             command.Parameters.AddWithValue("$filePath", GetNormalizedPath(filePath));
 
@@ -50,14 +69,15 @@ namespace Nager.FileCompressService.Services
             return Convert.ToInt64(result) > 0;
         }
 
+        /// <inheritdoc/>
         public async Task MarkAsCompressedAsync(
             string filePath,
             CancellationToken cancellationToken = default)
         {
-            using var connection = new SqliteConnection(this._connectionString);
+            await using var connection = new SqliteConnection(this._connectionString);
             await connection.OpenAsync(cancellationToken);
 
-            var command = connection.CreateCommand();
+            await using var command = connection.CreateCommand();
             // INSERT OR REPLACE verhindert Fehler, falls die Datei bereits als komprimiert markiert ist
             command.CommandText = @"
             INSERT OR REPLACE INTO CompressionHistory (FilePath, CompressedAt)
@@ -69,14 +89,15 @@ namespace Nager.FileCompressService.Services
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
 
+        /// <inheritdoc/>
         public async Task UnmarkAsCompressedAsync(
             string filePath,
             CancellationToken cancellationToken = default)
         {
-            using var connection = new SqliteConnection(this._connectionString);
+            await using var connection = new SqliteConnection(this._connectionString);
             await connection.OpenAsync(cancellationToken);
 
-            var command = connection.CreateCommand();
+            await using var command = connection.CreateCommand();
             command.CommandText = "DELETE FROM CompressionHistory WHERE FilePath = $filePath;";
             command.Parameters.AddWithValue("$filePath", GetNormalizedPath(filePath));
 

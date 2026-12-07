@@ -11,14 +11,29 @@
     <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.10" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.10" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.10" />
+    <PackageReference Include="NetVips" Version="3.2.0" />
     <PackageReference Include="Quartz" Version="3.18.2" />
     <PackageReference Include="Quartz.Extensions.Hosting" Version="3.18.2" />
     <PackageReference Include="Serilog.Extensions.Logging" Version="10.0.0" />
     <PackageReference Include="Serilog.Settings.Configuration" Version="10.0.1" />
     <PackageReference Include="Serilog.Sinks.Console" Version="6.1.1" />
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
-    <PackageReference Include="SixLabors.ImageSharp" Version="3.1.12" />
-    <PackageReference Include="SkiaSharp" Version="4.150.1" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.4" />
+  </ItemGroup>
+
+  <!--
+    libvips native binaries (LGPL-3.0-or-later, dynamically linked).
+    win-x64 is the release target, the other platforms are only referenced to build and test on development machines and in CI.
+    Do not set IncludeNativeLibrariesForSelfExtract: libvips-42.dll has to stay a separate, replaceable file next to the executable.
+  -->
+  <ItemGroup>
+    <PackageReference Include="NetVips.Native.win-x64" Version="8.18.8" GeneratePathProperty="true" />
+    <PackageReference Include="NetVips.Native.linux-x64" Version="8.18.8" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
+    <PackageReference Include="NetVips.Native.osx-arm64" Version="8.18.8" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
+  </ItemGroup>
+
+  <!-- License notices of libvips and its dependencies, shipped next to libvips-42.dll -->
+  <ItemGroup Condition="'$(PkgNetVips_Native_win-x64)' != ''">
+    <None Include="$(PkgNetVips_Native_win-x64)\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES-libvips.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
