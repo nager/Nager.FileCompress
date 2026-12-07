@@ -23,6 +23,16 @@ namespace Nager.FileCompressService.Models
                 failures.Add($"{FileProcessorOptions.SectionName}:MaxDegreeOfParallelism must be 0 (auto) or greater.");
             }
 
+            if (!Enum.IsDefined(options.HistoryStore))
+            {
+                failures.Add($"{FileProcessorOptions.SectionName}:HistoryStore must be 'Sqlite' or 'NtfsAds'.");
+            }
+            else if (options.HistoryStore == HistoryStore.NtfsAds && !OperatingSystem.IsWindows())
+            {
+                // On other systems "photo.jpg:nagerfilecompress" would be created as a separate file
+                failures.Add($"{FileProcessorOptions.SectionName}:HistoryStore 'NtfsAds' is only supported on Windows.");
+            }
+
             var imageOptimizer = options.ImageOptimizer;
             if (imageOptimizer is null)
             {

@@ -11,12 +11,12 @@ The service processes images safely: it preserves original file metadata (creati
 ## Features
 
 * **Background Automation:** Runs as a native Windows Service with zero user interaction required.
-* **Parallel Processing**: Configurable degree of parallelism to optimize performance on multi-core systems.
+* **Parallel Processing**: The image engine decides how many files are processed at the same time (libvips: one file per CPU core, one thread per image), so the CPU is used fully without being parallelized twice. `MaxDegreeOfParallelism` can limit it further.
 * **Smart Thresholding:** Only writes an optimized file if **more than 20% space savings** are achieved (configurable via `MinimumSavingsPercentage`).
 * **Timestamp Preservation:** Keeps the exact same **Creation Date** and **Modification Date** as the original file.
 * **Metadata Retention:** Uses **[libvips](https://www.libvips.org/)** (via [NetVips](https://github.com/kleisauke/net-vips)) for processing. Embedded **EXIF**, **XMP** and **ICC color profiles** remain intact, images are rotated according to their EXIF orientation.
 * **Efficient Encoding:** JPEG is encoded with the **mozjpeg** optimizations (trellis quantization, optimized progressive scans), WebP with libwebp.
-* **Safety Rules:** Truncated images, animated or multi-page images (GIF, WebP, TIFF) and files that are not images are never replaced.
+* **Safety Rules:** Truncated images, animated or multi-page images (GIF, WebP, TIFF) and files that are not images are never replaced. Only files with a JPEG, PNG, GIF, WebP or TIFF signature are decoded (the file extension alone is not trusted), and libvips loaders that are not hardened against malicious files (e.g. SVG) are blocked.
 * **Flexible Format Output:** Supports conversion between image formats (e.g., converting to webp or maintaining jpeg) and custom quality settings.
 * **Safe Mode:** Includes an `AnalyzeOnly` flag to simulate optimization and preview potential space savings without modifying files.
 
@@ -52,8 +52,9 @@ The service is configured via the `appsettings.json` file. You can define the ta
     }
   },
   "FileProcessor": {
-    "MaxDegreeOfParallelism": 4,
+    "MaxDegreeOfParallelism": 0,
     "AnalyzeOnly": true,
+    "HistoryStore": "Sqlite",
     "SourceDirectory": "C:\\Temp\\TestImageData",
     "ImageOptimizer": {
       "FileExtensions": [
@@ -74,8 +75,9 @@ The service is configured via the `appsettings.json` file. You can define the ta
 
 | Key | Type | Description |
 | --- | --- | --- |
-| `FileProcessor.MaxDegreeOfParallelism` | `int` | Defines the maximum number of files processed in parallel. |
+| `FileProcessor.MaxDegreeOfParallelism` | `int` | `0` (default): the image engine decides how many files are processed at the same time (libvips: one per CPU core). A greater value is an upper limit, e.g. to keep CPU cores free for other applications. |
 | `FileProcessor.AnalyzeOnly` | `bool` | If `true`, the service only calculates potential savings and logs them without modifying or deleting files. Set to `false` for active production optimization. |
+| `FileProcessor.HistoryStore` | `string` | Where processed files are remembered: `Sqlite` (default) or `NtfsAds` (Windows/NTFS only), see [History Store](#history-store). |
 | `FileProcessor.SourceDirectory` | `string` | The absolute path to the directory that should be scanned for images. |
 | `FileProcessor.ImageOptimizer.FileExtensions` | `string[]` | An array of file extensions to include in the scan (e.g., `[".jpg", ".jpeg"]`). |
 | `FileProcessor.ImageOptimizer.Quality` | `int` | The quality level for the optimized image (typically between `70` and `100`). |
@@ -84,6 +86,24 @@ The service is configured via the `appsettings.json` file. You can define the ta
 | `FileProcessor.ImageOptimizer.KeepOriginal` | `bool` | If `true`, the optimized image is written next to the original as `name_optimized.ext` and the original is kept. If `false`, the original is replaced (see below). |
 
 The configuration is validated at startup (e.g. `Quality` must be between 1 and 100), invalid settings are written to the log and the service stops.
+
+### History Store
+
+The service remembers every processed file (optimized, not worth it, unsupported or broken), together with its size and modification date, so it is not processed again every night. A changed file (e.g. replaced by a new photo with the same name) is processed again. Two stores are available:
+
+| | `Sqlite` (default) | `NtfsAds` |
+| --- | --- | --- |
+| Storage | `compression_history.sqlite` next to the executable | NTFS alternate data stream `nagerfilecompress` of every processed file (`photo.jpg:nagerfilecompress`) |
+| File system | any | Windows and NTFS only (or an SMB share that supports streams); rejected at startup on other systems |
+| Renaming or moving files and folders | processed again (the path is the key; savings below `MinimumSavingsPercentage` are not written) | kept, the information travels with the file |
+| Reinstalling or moving the service | history is lost unless the database file is copied | kept |
+| Copying files to FAT32/exFAT, cloud storage, ZIP archives | not affected | the stream is lost, the file is processed again |
+| Files are changed | no | a stream is added to every processed file; modification date and attributes (e.g. read-only) are kept |
+| Inspect | any SQLite tool, table `CompressionHistory` | `Get-Content -Path .\photo.jpg -Stream nagerfilecompress` |
+| Reset | delete `compression_history.sqlite` | `tools\Remove-NagerFileCompressStream.ps1 -TargetPath "D:\Images"` |
+
+Use `NtfsAds` if the images are reorganized often (renamed or moved between folders) or the service is reinstalled without keeping its folder; otherwise use `Sqlite`, which does not touch the image files.
+Switching the store starts with an empty history: all files are evaluated once more, already optimized files are usually below `MinimumSavingsPercentage` and stay unchanged.
 
 ---
 
@@ -96,10 +116,12 @@ The configuration is validated at startup (e.g. `Quality` must be between 1 and 
 $$\text{Percent Saved} = 100 - \left( \frac{\text{Compressed Size}}{\text{Original Size}} \times 100 \right)$$
 
 
-4. **Apply:** If $\text{Percent Saved} > 20\\%$ (`MinimumSavingsPercentage`), the optimized file is written (unless `AnalyzeOnly` is `true`). With `KeepOriginal: false` the original is replaced:
-   * **Same format** (e.g. JPEG → JPEG): the optimized file replaces the original in one step, the file name (including the spelling of the extension, e.g. `.JPEG`) is kept.
+4. **Apply:** If $\text{Percent Saved} > 20\\%$ (`MinimumSavingsPercentage`), the optimized file is written (unless `AnalyzeOnly` is `true`). It is first written to a temporary file with a unique name (`~nfc-{guid}.tmp`) in the same folder, so two images with the same name (`photo.jpg`, `photo.jpeg`) never share a file. Leftover temporary files (e.g. after a power failure) are removed on the next run. Then:
+   * **Keep original** (`KeepOriginal: true`): the file is renamed to `name_optimized.ext`. An existing file with that name is never overwritten.
+   * **Same format** (e.g. JPEG → JPEG): the optimized file replaces the original in one step, the file name (including the spelling of the extension, e.g. `.JPEG`) is kept. On Windows the permissions (ACL), attributes, creation time and alternate data streams of the original are kept. Read-only files are not changed.
    * **Format change** (e.g. JPEG → WebP): the optimized file gets the original name with the new extension (`photo.jpg` → `photo.webp`). The original is only deleted after this rename succeeded. If a file with the new name already exists, nothing is changed.
 5. **Sync Metadata:** The **Creation Time** and **Last Write Time** (Modification Date) are copied from the original file onto the optimized file, **EXIF, XMP and ICC** data are kept by the encoder.
+6. **Remember:** Every processed file is stored in the [History Store](#history-store) (default: `compression_history.sqlite` next to the executable), together with its size and modification date. Files that were optimized, not worth it, are not supported or cannot be decoded (e.g. truncated) are skipped on the next runs, until they change (e.g. replaced by a new photo with the same name).
 
 ---
 

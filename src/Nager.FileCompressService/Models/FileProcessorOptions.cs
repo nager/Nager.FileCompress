@@ -11,10 +11,12 @@
         public const string SectionName = "FileProcessor";
 
         /// <summary>
-        /// Gets or sets the maximum number of concurrent file compression operations.
+        /// Gets or sets the upper limit of files that are processed at the same time.
         /// </summary>
         /// <value>
-        /// The maximum degree of parallelism. A value of 0 dynamically falls back to <see cref="Environment.ProcessorCount"/>.
+        /// 0 (default): the image engine decides (<see cref="Optimizer.IImageOptimizer.MaxDegreeOfParallelism"/>), e.g. libvips
+        /// processes one file per CPU core. A greater value limits the parallelism further, e.g. to keep CPU cores free for other applications.
+        /// It never raises the parallelism above the value of the image engine.
         /// </value>
         public int MaxDegreeOfParallelism { get; set; } = 0;
 
@@ -31,6 +33,14 @@
         /// otherwise, <see langword="false"/>.
         /// </value>
         public bool AnalyzeOnly { get; set; } = true;
+
+        /// <summary>
+        /// Gets or sets where the service remembers which files were already processed.
+        /// </summary>
+        /// <value>
+        /// <see cref="Models.HistoryStore.Sqlite"/> (default) or <see cref="Models.HistoryStore.NtfsAds"/> (Windows and NTFS only).
+        /// </value>
+        public HistoryStore HistoryStore { get; set; } = HistoryStore.Sqlite;
 
         /// <summary>
         /// Gets or sets the specific encoder configurations, target quality levels, and format outputs for the underlying image optimizer engine.

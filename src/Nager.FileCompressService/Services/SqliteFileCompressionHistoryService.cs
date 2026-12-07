@@ -6,10 +6,18 @@ namespace Nager.FileCompressService.Services
     /// Stores the compression history in a SQLite database next to the executable.
     /// </summary>
     /// <remarks>
-    /// Register this service as singleton, the database is initialized once in the constructor.
+    /// <para>Register this service as singleton, the database is initialized once in the constructor.</para>
+    /// <para>
+    /// Besides the path, the size and the last write time of the file are stored. If one of them changes
+    /// (e.g. the file was replaced by a new photo with the same name), the file is processed again.
+    /// Entries of older versions without size and time stay valid.
+    /// </para>
     /// </remarks>
     public class SqliteFileCompressionHistoryService : IFileCompressionHistoryService
     {
+        private const string StatusCompressed = "compressed";
+        private const string StatusSkipped = "skipped";
+
         private readonly string _connectionString;
 
         /// <summary>
@@ -40,17 +48,45 @@ namespace Nager.FileCompressService.Services
             using var connection = new SqliteConnection(this._connectionString);
             connection.Open();
 
-            using var command = connection.CreateCommand();
+            using (var command = connection.CreateCommand())
+            {
+                // WAL allows readers and a writer at the same time (files are processed in parallel)
+                command.CommandText = @"
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE IF NOT EXISTS CompressionHistory (
+                    FilePath TEXT PRIMARY KEY,
+                    CompressedAt TEXT NOT NULL
+                );";
 
-            // WAL allows readers and a writer at the same time (files are processed in parallel)
-            command.CommandText = @"
-            PRAGMA journal_mode = WAL;
-            CREATE TABLE IF NOT EXISTS CompressionHistory (
-                FilePath TEXT PRIMARY KEY,
-                CompressedAt TEXT NOT NULL
-            );";
+                command.ExecuteNonQuery();
+            }
 
-            command.ExecuteNonQuery();
+            // Columns added after the first version, existing databases are extended
+            var existingColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = "SELECT name FROM pragma_table_info('CompressionHistory');";
+                using var reader = command.ExecuteReader();
+                while (reader.Read())
+                {
+                    existingColumns.Add(reader.GetString(0));
+                }
+            }
+
+            (string Name, string Type)[] columns =
+            [
+                ("FileSize", "INTEGER"),
+                ("LastWriteTimeUtcTicks", "INTEGER"),
+                ("Status", "TEXT"),
+                ("Reason", "TEXT")
+            ];
+
+            foreach (var column in columns.Where(column => !existingColumns.Contains(column.Name)))
+            {
+                using var command = connection.CreateCommand();
+                command.CommandText = $"ALTER TABLE CompressionHistory ADD COLUMN {column.Name} {column.Type};";
+                command.ExecuteNonQuery();
+            }
         }
 
         /// <inheritdoc/>
@@ -62,29 +98,72 @@ namespace Nager.FileCompressService.Services
             await connection.OpenAsync(cancellationToken);
 
             await using var command = connection.CreateCommand();
-            command.CommandText = "SELECT COUNT(1) FROM CompressionHistory WHERE FilePath = $filePath;";
+            command.CommandText = "SELECT FileSize, LastWriteTimeUtcTicks FROM CompressionHistory WHERE FilePath = $filePath;";
             command.Parameters.AddWithValue("$filePath", GetNormalizedPath(filePath));
 
-            var result = await command.ExecuteScalarAsync(cancellationToken);
-            return Convert.ToInt64(result) > 0;
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return false;
+            }
+
+            if (reader.IsDBNull(0) || reader.IsDBNull(1))
+            {
+                // Entry of an older version without size and time
+                return true;
+            }
+
+            var fileInfo = new FileInfo(filePath);
+            if (!fileInfo.Exists)
+            {
+                return false;
+            }
+
+            return fileInfo.Length == reader.GetInt64(0) &&
+                fileInfo.LastWriteTimeUtc.Ticks == reader.GetInt64(1);
         }
 
         /// <inheritdoc/>
-        public async Task MarkAsCompressedAsync(
+        public Task MarkAsCompressedAsync(
             string filePath,
             CancellationToken cancellationToken = default)
         {
+            return this.MarkAsync(filePath, StatusCompressed, reason: null, cancellationToken);
+        }
+
+        /// <inheritdoc/>
+        public Task MarkAsSkippedAsync(
+            string filePath,
+            string reason,
+            CancellationToken cancellationToken = default)
+        {
+            return this.MarkAsync(filePath, StatusSkipped, reason, cancellationToken);
+        }
+
+        private async Task MarkAsync(
+            string filePath,
+            string status,
+            string? reason,
+            CancellationToken cancellationToken)
+        {
+            // The state of the file when it was processed, a later change leads to a new processing
+            var fileInfo = new FileInfo(filePath);
+
             await using var connection = new SqliteConnection(this._connectionString);
             await connection.OpenAsync(cancellationToken);
 
             await using var command = connection.CreateCommand();
-            // INSERT OR REPLACE verhindert Fehler, falls die Datei bereits als komprimiert markiert ist
+            // INSERT OR REPLACE updates the entry if the file was processed before
             command.CommandText = @"
-            INSERT OR REPLACE INTO CompressionHistory (FilePath, CompressedAt)
-            VALUES ($filePath, $compressedAt);";
+            INSERT OR REPLACE INTO CompressionHistory (FilePath, CompressedAt, FileSize, LastWriteTimeUtcTicks, Status, Reason)
+            VALUES ($filePath, $compressedAt, $fileSize, $lastWriteTimeUtcTicks, $status, $reason);";
 
             command.Parameters.AddWithValue("$filePath", GetNormalizedPath(filePath));
             command.Parameters.AddWithValue("$compressedAt", DateTime.UtcNow.ToString("o"));
+            command.Parameters.AddWithValue("$fileSize", fileInfo.Exists ? (object)fileInfo.Length : DBNull.Value);
+            command.Parameters.AddWithValue("$lastWriteTimeUtcTicks", fileInfo.Exists ? (object)fileInfo.LastWriteTimeUtc.Ticks : DBNull.Value);
+            command.Parameters.AddWithValue("$status", status);
+            command.Parameters.AddWithValue("$reason", (object?)reason ?? DBNull.Value);
 
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -105,7 +184,7 @@ namespace Nager.FileCompressService.Services
         }
 
         /// <summary>
-        /// Normalisiert den Dateipfad (z. B. absolute Pfade), damit Treffer eindeutig bleiben.
+        /// Normalizes the file path (absolute, lower case), so the same file always gets the same key.
         /// </summary>
         private static string GetNormalizedPath(string filePath)
         {

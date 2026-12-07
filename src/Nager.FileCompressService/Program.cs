@@ -164,8 +164,15 @@ try
     builder.Services.AddSingleton<IValidateOptions<FileProcessorOptions>, FileProcessorOptionsValidator>();
 
     builder.Services.AddSingleton<IImageOptimizer, NetVipsImageOptimizer>();
-    //builder.Services.AddSingleton<IFileCompressionHistoryService, NtfsAdsFileCompressionHistoryService>();
-    builder.Services.AddSingleton<IFileCompressionHistoryService>(_ => new SqliteFileCompressionHistoryService());
+    builder.Services.AddSingleton<IFileCompressionHistoryService>(serviceProvider =>
+    {
+        var historyStore = serviceProvider.GetRequiredService<IOptions<FileProcessorOptions>>().Value.HistoryStore;
+
+        // NtfsAds on other systems is rejected by the options validation at startup
+        return historyStore == HistoryStore.NtfsAds && OperatingSystem.IsWindows()
+            ? new NtfsAdsFileCompressionHistoryService()
+            : new SqliteFileCompressionHistoryService();
+    });
     builder.Services.AddTransient<IImageCompressionService, ImageCompressionService>();
 
     builder.Services.AddQuartz(q =>
@@ -206,9 +213,11 @@ try
     // Throws an OptionsValidationException with all configuration errors
     var options = host.Services.GetRequiredService<IOptions<FileProcessorOptions>>().Value;
 
+    var imageOptimizer = host.Services.GetRequiredService<IImageOptimizer>();
+    var effectiveParallelism = ImageCompressionService.GetMaxDegreeOfParallelism(options.MaxDegreeOfParallelism, imageOptimizer.MaxDegreeOfParallelism);
     var actualParallelism = options.MaxDegreeOfParallelism == 0
-        ? $"{Environment.ProcessorCount} (Auto-detected based on CPU cores)"
-        : options.MaxDegreeOfParallelism.ToString();
+        ? $"{effectiveParallelism} files at the same time (decided by the image engine)"
+        : $"{effectiveParallelism} files at the same time (configured limit {options.MaxDegreeOfParallelism}, image engine {imageOptimizer.MaxDegreeOfParallelism})";
 
     string extensionsInfo = "None configured";
     string qualityInfo = "N/A";
@@ -247,6 +256,7 @@ try
         " [Service Mode]           {Mode}\n" +
         " [Source Directory]       {SourceDir}\n" +
         " [Max Parallelism]        {Parallelism}\n" +
+        " [History Store]          {HistoryStore}\n" +
         "----------------------------------------------------------------------\n" +
         " Engine Settings (ImageOptimizer):\n" +
         " [Image Engine]           {ImageEngine}\n" +
@@ -259,6 +269,9 @@ try
         options.AnalyzeOnly ? "ANALYZE ONLY (Dry Run - No files will be modified)" : "PRODUCTION (Files will be optimized)",
         string.IsNullOrEmpty(options.SourceDirectory) ? "NOT SET (Service might fail)" : options.SourceDirectory,
         actualParallelism,
+        options.HistoryStore == HistoryStore.NtfsAds
+            ? "NTFS alternate data stream 'nagerfilecompress' of every file"
+            : "SQLite database compression_history.sqlite",
         imageEngineInfo,
         extensionsInfo,
         qualityInfo,

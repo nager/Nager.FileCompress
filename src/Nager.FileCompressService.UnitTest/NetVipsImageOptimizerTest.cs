@@ -10,6 +10,28 @@ namespace Nager.FileCompressService.UnitTest
         private static NetVipsImageOptimizer CreateOptimizer() => new(NullLogger<NetVipsImageOptimizer>.Instance);
 
         [TestMethod]
+        public void MaxDegreeOfParallelism_OneFilePerCpuCore_OneLibvipsThreadPerImage()
+        {
+            var optimizer = CreateOptimizer();
+
+            Assert.AreEqual(Environment.ProcessorCount, optimizer.MaxDegreeOfParallelism);
+            Assert.AreEqual(1, NetVips.NetVips.Concurrency);
+        }
+
+        [TestMethod]
+        public async Task UntrustedLoader_IsBlocked()
+        {
+            // SVG is loaded by librsvg, which libvips marks as not hardened against malicious files
+            var svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"300\"><rect width=\"400\" height=\"300\" fill=\"red\"/><!-- padding to exceed the minimum file size of 200 bytes ................................................. --></svg>"u8.ToArray();
+
+            using var temp = new TempDirectory();
+            var sourceFile = temp.Combine("image.jpg");
+            await File.WriteAllBytesAsync(sourceFile, svg);
+
+            await Assert.ThrowsAsync<InvalidImageException>(() => CreateOptimizer().CompressJpegAsync(sourceFile, temp.Combine("out.jpg"), quality: 60, minimumSavingsPercentage: 0));
+        }
+
+        [TestMethod]
         public void LibraryVersion_IsAvailable()
         {
             StringAssert.Matches(NetVipsImageOptimizer.LibraryVersion, new System.Text.RegularExpressions.Regex(@"^\d+\.\d+\.\d+$"));
@@ -144,7 +166,7 @@ namespace Nager.FileCompressService.UnitTest
             var bytes = await File.ReadAllBytesAsync(sourceFile);
             await File.WriteAllBytesAsync(sourceFile, bytes[..(bytes.Length / 2)]);
 
-            await Assert.ThrowsAsync<VipsException>(() => CreateOptimizer().CompressJpegAsync(sourceFile, outputFile, quality: 60));
+            await Assert.ThrowsAsync<InvalidImageException>(() => CreateOptimizer().CompressJpegAsync(sourceFile, outputFile, quality: 60));
 
             Assert.IsFalse(File.Exists(outputFile));
         }
